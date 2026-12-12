@@ -3209,7 +3209,7 @@ ROW_DEV("ar_gather_2rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block flag handshake",
     "exactly 2 ranks, peer-accessible; y is [2 * numel] with rank r's input at r * numel; scratch sized by the full message; cudagraph-safe",
     D_10,
-    R4D_PRIO_AR_ONESHOT, cArGather2, ROW(tAr), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_2rank, nullptr, nullptr, nullptr, r4d_shape_all_gather),
+    R4D_PRIO_AR_ONESHOT, cArGather2, ROW(tAr), nullptr, r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_gather_2rank, nullptr, nullptr, nullptr, r4d_shape_all_gather),
 
 ROW_DEV("ar_gather_4rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
@@ -3233,7 +3233,7 @@ ROW_DEV("ar_oneshot_2rank_wht6", "all_reduce", "ar",
     "all-reduce (sum) with a Walsh-Hadamard-rotated 6-bit wire payload -- lossy",
     "exactly 2 ranks, peer-accessible; groups of 64 elements; cudagraph-safe",
     "bf16 / fp16 payload, 6 bits + bf16 scale per group on the wire, fp32 accumulate",
-    R4D_PRIO_AR_ONESHOT, cArWht6, ROW(tAr), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
+    R4D_PRIO_AR_ONESHOT, cArWht6, ROW(tAr), nullptr, r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
 
 /* The two above at `overlap` 1: same entry points and arithmetic, with a launch that leaves the
  * CUs to the compute running beside it (tArLane). */
@@ -3247,7 +3247,7 @@ ROW_DEV("ar_oneshot_2rank_wht6_lane", "all_reduce", "ar",
     "all-reduce (sum) with a Walsh-Hadamard-rotated 6-bit wire payload -- lossy; narrow launch beside compute",
     "exactly 2 ranks, peer-accessible, overlap 1; groups of 64 elements; cudagraph-safe",
     "bf16 / fp16 payload, 6 bits + bf16 scale per group on the wire, fp32 accumulate",
-    R4D_PRIO_AR_ONESHOT + 1, cArWht6Lane, ROW(tArLane), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
+    R4D_PRIO_AR_ONESHOT + 1, cArWht6Lane, ROW(tArLane), nullptr, r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
 
 ROW_DEV("ar_gather_3rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, the wide family's per-block handshake",

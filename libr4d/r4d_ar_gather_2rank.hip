@@ -15,6 +15,7 @@
 // `dtype` only converts n_elem to bytes.
 #include "r4d.h"
 #include "r4d_ar_seq.h"
+#include "r4d_emit.h"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -41,7 +42,8 @@ __device__ __forceinline__ unsigned int r4d_g_load_acq(const unsigned int* p) {
 // and saves a transpose launch. `dp16` is the output's row pitch in words: 2 * row16 for a tight
 // [rows][2][row16], more when the gathered rows are the leading columns of a wider buffer.
 __device__ __forceinline__ int r4d_g_dst(int k, int row16, int n16, int who, int dp16) {
-  if (row16 <= 0 || row16 >= n16) return who * n16 + k;
+  if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
+  if (row16 >= n16) return who * n16 + k;
   const int m = k / row16, c = k - m * row16;
   return m * dp16 + who * row16 + c;
 }
@@ -157,10 +159,10 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
   // The output's row pitch in elements, 0 for a tight [rows][2][row]: whole words, at least the
   // two ranks' row.
   const long dpb = (long)dpitch * esize;
-  if (dpitch > 0 && (row16 <= 0 || dpb % 16 != 0 || dpitch < 2 * row_elems))
+  if (dpitch > 0 && (dpb % 16 != 0 || (row16 > 0 ? dpitch < 2 * row_elems : dpitch < n_elem)))
     throw std::runtime_error("all_gather: the output pitch is not a whole number of 16B words "
                              "at least two rows wide");
-  const int dp16 = dpitch > 0 ? (int)(dpb / 16) : 2 * row16;
+  const int dp16 = dpitch > 0 ? (int)(dpb / 16) : (row16 > 0 ? 2 * row16 : n16);
   // The input's row pitch in elements, 0 for tight rows: whole words, at least a row.
   const long spb = (long)spitch * esize;
   if (spitch > 0 && (row16 <= 0 || spb % 16 != 0 || spitch < row_elems))
@@ -178,8 +180,10 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
   nt &= ~31;   // whole waves: the push check's wave sum reads all 32 lanes
-  r4d_ar_gather_2rank_kernel<<<nb, nt, 0, st>>>(
-      (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,
-      (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,
-      (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw, stage);
+  const int rc = R4D_EMIT((RadStream)st, r4d_ar_gather_2rank_kernel, dim3((unsigned)nb),
+                          dim3((unsigned)nt), 0, (const int4*)inp, (int4*)peer_scratch,
+                          (const int4*)my_scratch, (int4*)out, (unsigned*)peer_flags,
+                          (unsigned*)my_flags, (unsigned*)seq_ctrs, n16, (int)slot_stride16,
+                          (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw, stage);
+  if (rc != RAD_OK) throw std::runtime_error("all_gather: hipLaunchKernel failed");
 }
