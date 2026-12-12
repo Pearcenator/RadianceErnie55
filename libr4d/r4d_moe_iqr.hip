@@ -128,9 +128,10 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                                         float (&v)[kDotRows]) {
     using D = Dec<F>;
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const r4d_iqr_gf32 cf = (r4d_iqr_gf32)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t A = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -350,11 +351,12 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     const uint32_t nrows = re - rs;
 
     /* ---- the expert's class and buffers, and this wave's tile of it. */
+    typedef const void* const __attribute__((address_space(1)))* r4d_iqr_gvp;
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const IqrCls& C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
+    const IqrCls C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
     Ctx c{};
-    c.W = uniform((const uint8_t*)C.w[e >> cshift]);
-    c.S = uniform((const uint8_t*)C.s[e >> cshift]);
+    c.W = uniform((const uint8_t*)((r4d_iqr_gvp)C.w)[e >> cshift]);
+    c.S = uniform((const uint8_t*)((r4d_iqr_gvp)C.s)[e >> cshift]);
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
@@ -508,7 +510,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         uint32_t mad_A = 0u, mad_Bc = 0u;
         D::mad_ab(c, mad_A, mad_Bc);
         constexpr Form ff_cf{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const float* const cf_ptr = uniform((const float*)(c.S + cf_off(ff_cf, c.N, (int64_t)c.nkb * 128)));
+        const r4d_iqr_gf32 cf_ptr = (r4d_iqr_gf32)uniform((const float*)(c.S + cf_off(ff_cf, c.N, (int64_t)c.nkb * 128)));
         auto bload = [&](uint32_t j, uint32_t kb, i2v (&b)[8], float& sv) {
             const uint8_t* xp;
             if constexpr (XO) {
@@ -632,7 +634,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
  * its last write. Eight token tiles a block hold 237 registers: six waves a SIMD. */
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
           bool PK = false, bool PAIRS = false>
-__global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT >= 12u ? 6 : (NT > 8u ? 7 : 8))
+__global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT >= 12u ? 5 : (NT >= 10u ? 6 : (NT > 4u ? 7 : 8)))
 void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map,

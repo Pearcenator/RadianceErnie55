@@ -404,6 +404,22 @@ __device__ __forceinline__ void hc_enter_body(HC_ENTER_PARAMS) {
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
+    if ((n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0
+        && (((uintptr_t)x & 15u) == 0u) && (((uintptr_t)h & 15u) == 0u)) {
+        for (long i8 = ((long)blockIdx.y * kThreads + threadIdx.x) * 8;
+             i8 < n; i8 += (long)gridDim.y * kThreads * 8) {
+            const uint4 v = *(const uint4*)(xp + i8);
+            if (hc == 4) {
+                *(uint4*)(hp + i8)         = v;
+                *(uint4*)(hp + n + i8)     = v;
+                *(uint4*)(hp + 2 * n + i8) = v;
+                *(uint4*)(hp + 3 * n + i8) = v;
+            } else {
+                for (int c = 0; c < hc; ++c) *(uint4*)(hp + (long)c * n + i8) = v;
+            }
+        }
+        return;
+    }
     for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
         for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
@@ -431,13 +447,41 @@ void hc_enter_kernel(HC_ENTER_PARAMS) {
 __device__ __forceinline__ void hc_write_body(HC_WRITE_PARAMS) {
     const long r = blockIdx.x;
     if (r >= rows) return;
+    const unsigned short* yp = y + r * yrow;
+    unsigned short*       hp = h + r * hrow;
+    if (hc == 4 && (n & 7) == 0 && (yrow & 7) == 0 && (hrow & 7) == 0
+        && (((uintptr_t)y & 15u) == 0u) && (((uintptr_t)h & 15u) == 0u)) {
+        const unsigned short* ir = inj + r * irow;
+        const float g0 = bf2f(ir[0]), g1 = bf2f(ir[1]), g2 = bf2f(ir[2]), g3 = bf2f(ir[3]);
+        for (long i8 = ((long)blockIdx.y * kThreads + threadIdx.x) * 8;
+             i8 < n; i8 += (long)gridDim.y * kThreads * 8) {
+            const uint4 yv  = *(const uint4*)(yp + i8);
+            const uint4 hv0 = *(const uint4*)(hp + i8);
+            const uint4 hv1 = *(const uint4*)(hp + n + i8);
+            const uint4 hv2 = *(const uint4*)(hp + 2 * n + i8);
+            const uint4 hv3 = *(const uint4*)(hp + 3 * n + i8);
+            float vf[8], h0[8], h1[8], h2[8], h3[8];
+            bf8_f(yv, vf);
+            bf8_f(hv0, h0); bf8_f(hv1, h1); bf8_f(hv2, h2); bf8_f(hv3, h3);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                h0[q] = h0[q] + g0 * vf[q];
+                h1[q] = h1[q] + g1 * vf[q];
+                h2[q] = h2[q] + g2 * vf[q];
+                h3[q] = h3[q] + g3 * vf[q];
+            }
+            *(uint4*)(hp + i8)         = f2bf8(h0);
+            *(uint4*)(hp + n + i8)     = f2bf8(h1);
+            *(uint4*)(hp + 2 * n + i8) = f2bf8(h2);
+            *(uint4*)(hp + 3 * n + i8) = f2bf8(h3);
+        }
+        return;
+    }
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
     __shared__ float s_g[kHcMax];
     if ((int)threadIdx.x < hc) s_g[threadIdx.x] = bf2f(inj[r * irow + threadIdx.x]);
     __syncthreads();
-    const unsigned short* yp = y + r * yrow;
-    unsigned short*       hp = h + r * hrow;
     for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {

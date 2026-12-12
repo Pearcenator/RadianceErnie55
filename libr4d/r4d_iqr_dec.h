@@ -79,6 +79,20 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
+/* Global address space pointers (address_space(1)) so wave-uniform SGPR pointers reconstructed via
+ * readfirstlane emit global_load (with SADDR SGPR base and separate loadcnt/dscnt) instead of
+ * flat_load on gfx12. */
+typedef unsigned r4d_iqr_u4v __attribute__((ext_vector_type(4)));
+typedef unsigned r4d_iqr_u3v __attribute__((ext_vector_type(3)));
+typedef unsigned r4d_iqr_u2v __attribute__((ext_vector_type(2)));
+typedef __attribute__((address_space(1))) const uint8_t*     r4d_iqr_gu8;
+typedef __attribute__((address_space(1))) const uint16_t*    r4d_iqr_gu16;
+typedef __attribute__((address_space(1))) const uint32_t*    r4d_iqr_gu32;
+typedef __attribute__((address_space(1))) const float*       r4d_iqr_gf32;
+typedef __attribute__((address_space(1))) const r4d_iqr_u2v* r4d_iqr_gu2;
+typedef __attribute__((address_space(1))) const r4d_iqr_u3v* r4d_iqr_gu3;
+typedef __attribute__((address_space(1))) const r4d_iqr_u4v* r4d_iqr_gu4;
+
 template <uint32_t N>
 __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
 #pragma unroll
@@ -87,17 +101,17 @@ __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool
     uint32_t i = 0;
 #pragma unroll
     for (; i + 4u <= N; i += 4u) {
-        const uint4 v = *(const uint4*)(p + 4 * i);
+        const r4d_iqr_u4v v = *(r4d_iqr_gu4)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
     }
     if constexpr (N % 4u == 3u) {
-        const uint3 v = *(const uint3*)(p + 4 * i);
+        const r4d_iqr_u3v v = *(r4d_iqr_gu3)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
     } else if constexpr (N % 4u == 2u) {
-        const uint2 v = *(const uint2*)(p + 4 * i);
+        const r4d_iqr_u2v v = *(r4d_iqr_gu2)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y;
     } else if constexpr (N % 4u == 1u) {
-        d[i] = *(const uint32_t*)(p + 4 * i);
+        d[i] = *(r4d_iqr_gu32)(p + 4 * i);
     }
 }
 
@@ -112,11 +126,11 @@ template <class F>
 __device__ __forceinline__ uint32_t own_scale(const Ctx& c, uint32_t r, uint32_t kb) {
     const size_t i = ((size_t)(r / 16u) * c.nkb + kb) * 16u + r % 16u;
     if constexpr (F::SC == kBf16) {
-        return ((const uint16_t*)c.S)[i];
+        return ((r4d_iqr_gu16)c.S)[i];
     } else {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const float* s2 = (const float*)(c.S + s2_off(f, c.N, (int64_t)c.nkb * 128));
-        return bf16_bits(s2[F::SC == kE4m3Row ? r : 0u] * e4m3(c.S[i]));
+        const r4d_iqr_gf32 s2 = (r4d_iqr_gf32)(c.S + s2_off(f, c.N, (int64_t)c.nkb * 128));
+        return bf16_bits(s2[F::SC == kE4m3Row ? r : 0u] * e4m3(((r4d_iqr_gu8)c.S)[i]));
     }
 }
 /* The scale the GEMM folds a row's block kb at: its own, or with LRB its block's. */
@@ -124,7 +138,7 @@ template <class F>
 __device__ __forceinline__ uint32_t fold_scale(const Ctx& c, uint32_t r, uint32_t kb) {
     if constexpr (F::LRB != 0) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const uint16_t* bp = (const uint16_t*)(c.S + blk_off(f, c.N, (int64_t)c.nkb * 128));
+        const r4d_iqr_gu16 bp = (r4d_iqr_gu16)(c.S + blk_off(f, c.N, (int64_t)c.nkb * 128));
         return bp[(size_t)(r >> F::LRB) * c.nkb + kb];
     } else {
         return own_scale<F>(c, r, kb);
@@ -138,7 +152,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         (void)r;
-        return ((const float*)(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128)))[kb];
+        return ((r4d_iqr_gf32)(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128)))[kb];
     } else {
         return bscale(fold_scale<F>(c, r, kb));
     }
@@ -146,7 +160,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
 /* The factor row r's sums take in the epilogue: its kRowF32 scale, else 1. */
 template <class F>
 __device__ __forceinline__ float row_scale(const Ctx& c, uint32_t r) {
-    if constexpr (F::SC == kRowF32) return ((const float*)c.S)[r];
+    if constexpr (F::SC == kRowF32) return ((r4d_iqr_gf32)c.S)[r];
     else { (void)c; (void)r; return 1.0f; }
 }
 
@@ -240,7 +254,7 @@ struct Dec {
     __device__ static void stage(int8_t* tab, const Ctx& c, uint32_t tid, uint32_t nthr) {
         if constexpr (F::KIND == kTable || GRID || (TR && !MAD)) {
             constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-            const uint32_t* src = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+            const r4d_iqr_gu32 src = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
             if constexpr (HALF) {
                 for (uint32_t i = tid; i < (1u << F::L) / 4u; i += nthr) {
                     const uint32_t q = src[i];
@@ -274,7 +288,7 @@ struct Dec {
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
-            const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
+            const r4d_iqr_gu32 up = (r4d_iqr_gu32)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
@@ -286,7 +300,7 @@ struct Dec {
 
     __device__ static void mad_ab(const Ctx& c, uint32_t& A, uint32_t& Bc) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+        const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
         A  = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
         Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
     }
@@ -336,7 +350,7 @@ struct Dec {
                 /* bytesum((st * A + B) & 0x3F3F3F3F) - 126: st < 2^16 and A < 2^24, so the
                  * 24-bit multiply is the full product mod 2^32 */
                 constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-                const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+                const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
                 const uint32_t A = ab[0], Bc = ab[1];
 #pragma unroll
                 for (uint32_t i = 0; i < 64; ++i) {
@@ -413,7 +427,7 @@ struct Dec {
     __device__ static void hashes(const Raw& r, const Ctx& c, uint32_t (&h)[16][4]) {
         static_assert(MAD, "hashes: a computed trellis");
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+        const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
         const uint32_t A = ab[0], Bc = ab[1];
         uint32_t cw[4][NW], mw[4][NW];
         columns(r, cw);
@@ -430,7 +444,7 @@ struct Dec {
             constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
             const uint8_t* zp = c.W + aux_off(f, c.N, (int64_t)c.nkb * 128) +
                                 ((size_t)rt * c.nkb + kb) * 16u;
-            const uint4 z4 = *(const uint4*)zp;   /* the tile's 16 rows, one byte each */
+            const r4d_iqr_u4v z4 = *(r4d_iqr_gu4)zp;   /* the tile's 16 rows, one byte each */
             const uint32_t zd[4] = { z4.x, z4.y, z4.z, z4.w };
 #pragma unroll
             for (uint32_t q = 0; q < 16; ++q) {
