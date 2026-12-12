@@ -75,10 +75,12 @@ using r4d_moesort::scatter_small_kernel;
 using r4d_moegather::kGatherSlots;
 using r4d_moegather::kGatherSelfT;
 using r4d_moegather::gather_kernel;
+using r4d_moegather::gather_kernel10;
 using r4d_moegather::gather_kernel16;
 using r4d_moegather::gather_kernel16_q8;
 using r4d_moegather::kGatherCols;
 using r4d_moegather::r4dchain_moe_gather;
+using r4d_moegather::r4dchain_moe_gather10;
 using r4d_moegather::r4dchain_moe_gather16;
 using r4d_moegather::r4dchain_moe_gather16_q8;
 constexpr uint32_t kBlock = 128;          // the fp8 scale block, along K and along N
@@ -3556,10 +3558,12 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
                          al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
     const bool sixteen = top_k == 16 && n % (long long)kGatherCols == 0 && al16(ye->data, ye_ld) &&
                          al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
+    const bool ten     = top_k == 10 && n % (long long)kGatherCols == 0 && al16(ye->data, ye_ld) &&
+                         al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
     const int gpin = r4d_moe_gather_form(a);
     if (gpin < 0 || gpin > 3) return R4D_NO(RAD_E_INVAL);
     if (gpin == 2 && !wide_ok) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (gpin == 3 && !sixteen) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (gpin == 3 && !(sixteen || ten)) return R4D_NO(RAD_E_UNSUPPORTED);
     if (quant && gpin == 1) return R4D_NO(RAD_E_UNSUPPORTED);
     if ((gpin == 0 && wide_ok) || gpin == 2) {
         constexpr uint32_t NW = 8;
@@ -3589,6 +3593,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
     }
 
     const bool form16 = sixteen && gpin != 1;
+    const bool form10 = ten && gpin != 1;
+    const bool form8  = form16 || form10;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (self || given) && M <= 64;
     if (quant) {
         if (!form16) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -3617,7 +3623,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
         return RAD_OK;
     }
 
-    const unsigned gy = form16
+    const unsigned gy = form8
         ? (unsigned)((n + 256 * kGatherCols - 1) / (256 * kGatherCols))
         : (unsigned)((n + 255) / 256);
 #define R4D_MG(...)                                                                              \
@@ -3631,19 +3637,23 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
                        (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
     if (ew->dtype == RAD_F32) {
         if (chain) {
-            if (form16) R4D_MG(r4dchain_moe_gather16<256, true>);
-            else        R4D_MG(r4dchain_moe_gather<256, true>);
+            if (form16)      R4D_MG(r4dchain_moe_gather16<256, true>);
+            else if (form10) R4D_MG(r4dchain_moe_gather10<256, true>);
+            else             R4D_MG(r4dchain_moe_gather<256, true>);
         } else {
-            if (form16) R4D_MG(gather_kernel16<256, true>);
-            else        R4D_MG(gather_kernel<256, true>);
+            if (form16)      R4D_MG(gather_kernel16<256, true>);
+            else if (form10) R4D_MG(gather_kernel10<256, true>);
+            else             R4D_MG(gather_kernel<256, true>);
         }
     } else {
         if (chain) {
-            if (form16) R4D_MG(r4dchain_moe_gather16<256>);
-            else        R4D_MG(r4dchain_moe_gather<256>);
+            if (form16)      R4D_MG(r4dchain_moe_gather16<256>);
+            else if (form10) R4D_MG(r4dchain_moe_gather10<256>);
+            else             R4D_MG(r4dchain_moe_gather<256>);
         } else {
-            if (form16) R4D_MG(gather_kernel16<256>);
-            else        R4D_MG(gather_kernel<256>);
+            if (form16)      R4D_MG(gather_kernel16<256>);
+            else if (form10) R4D_MG(gather_kernel10<256>);
+            else             R4D_MG(gather_kernel<256>);
         }
     }
 #undef R4D_MG

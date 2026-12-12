@@ -634,6 +634,12 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                         { wkeys }, { wgath });
             if (!op_wag) return RAD_E_INVAL;
         }
+        const int64_t walk_step_form = []() -> int64_t {
+            const char* s = std::getenv("RADIANCE_DSPARK_WALK_FORM");
+            if (!s || !*s) return 1;
+            const long long v = std::strtoll(s, nullptr, 10);
+            return v == 0 ? 0 : 1;
+        }();
         for (int64_t l = 0; l <= kBlock; ++l) {
             const rad_op wop = RAD_OP(
                 b, "dspark_walk_step",
@@ -641,7 +647,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                            RAD_INT("rank", kRank), RAD_INT("n_vocab", g.n_vocab_all),
                            RAD_INT("N", Vs), RAD_INT("vocab_off", g.vocab_off),
                            RAD_INT("world", g.world), RAD_INT("anchor_stride", kBlock),
-                           RAD_STR("dtype", "f32"), RAD_INT("form", 0),
+                           RAD_STR("dtype", "f32"), RAD_INT("form", walk_step_form),
                            RAD_INT("succ_sharded", 1)),
                 RAD_WEIGHTS(w_mk1, w_mk2, t.mm_r, t.mm_t));
             op_wstep[l] = g.world > 1 ? rw(b, wop, { dlog, wgath, wkeys }, { wkeys, tokens })
@@ -662,6 +668,12 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
             : rw(b, cop, { tidx, tval, couple_draws }, { tidx, couple_state, tokens });
     };
     if (use_walk_topk) {
+        const int64_t walk_topk_form = []() -> int64_t {
+            const char* s = std::getenv("RADIANCE_DSPARK_WALK_FORM");
+            if (!s || !*s) return 2;
+            const long long v = std::strtoll(s, nullptr, 10);
+            return (v >= 0 && v <= 2) ? (int64_t)v : 2;
+        }();
         for (int64_t l = 0; l < kBlock; ++l) {
             const rad_op wop = RAD_OP(
                 b, "dspark_walk_topk",
@@ -669,7 +681,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                            RAD_INT("top_k", walk_r), RAD_INT("rank", kRank),
                            RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("N", Vs),
                            RAD_INT("vocab_off", g.vocab_off), RAD_INT("anchor_stride", kBlock),
-                           RAD_STR("dtype", "f32"), RAD_INT("form", 0),
+                           RAD_STR("dtype", "f32"), RAD_INT("form", walk_topk_form),
                            RAD_INT("succ_sharded", 1)),
                 RAD_WEIGHTS(w_mk1, w_mk2, t.mm_r, t.mm_t));
             op_wtopk[l] = (l == 0)

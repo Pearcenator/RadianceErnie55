@@ -432,6 +432,152 @@ __global__ __launch_bounds__(STAGED ? 128 : 256) void dspark_walk_topk_stage1_ke
     if constexpr (CH::on) r4d_chain_done();
 }
 
+/* SUBWAVE-8 ZERO-LDS COALESCED STAGE 1 (form 2, R == 256):
+ * 256 threads (8 waves) own 32 vocabulary rows (8 adjacent lanes per row, 16 bytes/lane = one 128-byte
+ * cache line per 8 lanes, four 128-byte lines per row across 4 vector uint4 loads, zero sw LDS staging,
+ * zero chunk barriers). Three warp XOR shuffles sum across the 8 lanes, and wave 0 extracts top_k directly
+ * from the block's 32 row scores in one pass. */
+constexpr int kSub8Threads = 256;
+constexpr int kSub8Rows    = kSub8Threads / 8;   // 32 rows per block
+
+template <bool SINGLE_S, bool HAS_MM>
+__device__ __forceinline__ void dspark_walk_topk_sub8_stage1_body(
+    const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
+    const int* __restrict__ prev, long ppitch, const r4d_u16* __restrict__ pred,
+    const r4d_u16* __restrict__ succ, unsigned long long* __restrict__ out_k,
+    float* __restrict__ out_v, int S, int step, int steps, int top_k, int V, int N,
+    int voff, int succ_voff, int n_blocks, const void* __restrict__ mm_r, unsigned mm_r_dt,
+    const void* __restrict__ mm_t, unsigned mm_t_dt) {
+    if ((int)blockIdx.x >= n_blocks) return;
+    constexpr int R = 256;
+    constexpr int kSeqCap = SINGLE_S ? 1 : kWalkSeqs;
+
+    __shared__ float su[kSeqCap * R];
+    __shared__ int sprev[kSeqCap];
+    __shared__ unsigned long long sk_32[kSub8Rows];
+    __shared__ float sv_32[kSub8Rows];
+
+    float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
+    if constexpr (HAS_MM) {
+        auto ld4 = [](const void* p, unsigned dt, int idx) -> float {
+            return dt == RAD_F32 ? ((const float*)p)[idx] : r4d_bf2f(((const r4d_u16*)p)[idx]);
+        };
+        mr0 = ld4(mm_r, mm_r_dt, 0); mr1 = ld4(mm_r, mm_r_dt, 1);
+        mr2 = ld4(mm_r, mm_r_dt, 2); mr3 = ld4(mm_r, mm_r_dt, 3);
+        mt0 = ld4(mm_t, mm_t_dt, 0); mt1 = ld4(mm_t, mm_t_dt, 1);
+        mt2 = ld4(mm_t, mm_t_dt, 2); mt3 = ld4(mm_t, mm_t_dt, 3);
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int sub = tid & 7;
+    const int row_in_blk = tid >> 3;
+    const int j = (int)blockIdx.x * kSub8Rows + row_in_blk;
+    const bool live = j < N;
+
+    for (int g0 = 0; g0 < S; g0 += kSeqCap) {
+        const int ng = SINGLE_S ? 1 : (S - g0 < kWalkSeqs ? S - g0 : kWalkSeqs);
+        if (tid < ng) {
+            const int s = g0 + tid;
+            sprev[tid] = (step == 0) ? anchor[(long)s * astride] : prev[(long)s * ppitch];
+        }
+        lds_barrier();
+        for (int i = tid; i < ng * R; i += kSub8Threads) {
+            const int sl = SINGLE_S ? 0 : (i >> 8);
+            const int r = SINGLE_S ? i : (i & 255);
+            const int p = sprev[sl];
+            su[sl * R + r] = (p >= 0 && p < V) ? r4d_bf2f(pred[(long)p * R + r]) : 0.0f;
+        }
+        lds_barrier();
+
+        float acc[kSeqCap];
+#pragma unroll
+        for (int sl = 0; sl < kSeqCap; ++sl) acc[sl] = 0.0f;
+
+        if (live) {
+            const r4d_u16* __restrict__ w = succ + (long)(succ_voff + j) * R;
+            R4dV8 v0, v1, v2, v3;
+            v0.v = *(const r4d_u32x4*)(w + 0 * 64 + sub * 8);
+            v1.v = *(const r4d_u32x4*)(w + 1 * 64 + sub * 8);
+            v2.v = *(const r4d_u32x4*)(w + 2 * 64 + sub * 8);
+            v3.v = *(const r4d_u32x4*)(w + 3 * 64 + sub * 8);
+            auto fold_chunk = [&](const R4dV8& vc, int cbase) {
+                float wf[8];
+#pragma unroll
+                for (int q = 0; q < 8; ++q) wf[q] = r4d_bf2f(vc.h[q]);
+                const int r0 = cbase + sub * 8;
+#pragma unroll
+                for (int sl = 0; sl < kSeqCap; ++sl) {
+                    if (SINGLE_S || sl < ng) {
+                        const float* u = su + sl * R + r0;
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) acc[sl] = __fmaf_rn(u[q], wf[q], acc[sl]);
+                    }
+                }
+            };
+            fold_chunk(v0, 0);
+            fold_chunk(v1, 64);
+            fold_chunk(v2, 128);
+            fold_chunk(v3, 192);
+        }
+
+        for (int sl = 0; sl < ng; ++sl) {
+            float ssum = acc[sl];
+            ssum += __shfl_xor(ssum, 4, 32);
+            ssum += __shfl_xor(ssum, 2, 32);
+            ssum += __shfl_xor(ssum, 1, 32);
+            if (sub == 0) {
+                float v = -INFINITY;
+                unsigned long long k = 0ull;
+                if (live) {
+                    v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + ssum;
+                    if constexpr (HAS_MM) {
+                        const float d0 = fmaxf(0.0f, mr0 - v);
+                        const float d1 = fmaxf(0.0f, v - mr1);
+                        const float d2 = fmaxf(0.0f, mr2 - v);
+                        const float d3 = fmaxf(0.0f, v - mr3);
+                        v = v + mt0 * d0 + mt1 * d1 + mt2 * d2 * d2 + mt3 * d3 * d3;
+                    }
+                    k = walk_key(v, voff + j);
+                }
+                sk_32[row_in_blk] = k;
+                sv_32[row_in_blk] = v;
+            }
+            lds_barrier();
+            if (tid < 32) {
+                unsigned long long kA = sk_32[lane];
+                const float vA = sv_32[lane];
+                for (int r = 0; r < top_k; ++r) {
+                    const unsigned long long m = walk_wave_max(kA);
+                    const unsigned wb = walk_wave_or((m && kA == m) ? __float_as_uint(vA) : 0u);
+                    if (m && kA == m) kA = 0ull;
+                    if (lane == 0) {
+                        const long dst = ((long)(g0 + sl) * n_blocks + (long)blockIdx.x) * top_k + r;
+                        out_k[dst] = m;
+                        out_v[dst] = m ? __uint_as_float(wb) : -INFINITY;
+                    }
+                }
+            }
+            lds_barrier();
+        }
+    }
+}
+
+template <bool SINGLE_S, bool HAS_MM, class CH = R4dUnchained>
+__global__ __launch_bounds__(kSub8Threads) void dspark_walk_topk_sub8_stage1_kernel(
+    const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
+    const int* __restrict__ prev, long ppitch, const r4d_u16* __restrict__ pred,
+    const r4d_u16* __restrict__ succ, unsigned long long* __restrict__ out_k,
+    float* __restrict__ out_v, int S, int step, int steps, int top_k, int V, int N,
+    int voff, int succ_voff, int n_blocks, const void* __restrict__ mm_r, unsigned mm_r_dt,
+    const void* __restrict__ mm_t, unsigned mm_t_dt) {
+    if constexpr (CH::on) r4d_chain_wait();
+    dspark_walk_topk_sub8_stage1_body<SINGLE_S, HAS_MM>(
+        logits, lpitch, anchor, astride, prev, ppitch, pred, succ, out_k, out_v, S, step, steps,
+        top_k, V, N, voff, succ_voff, n_blocks, mm_r, mm_r_dt, mm_t, mm_t_dt);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 __device__ __forceinline__ void dspark_walk_topk_stage2_body(
     const unsigned long long* __restrict__ in_k, const float* __restrict__ in_v,
     int* __restrict__ idx_out, long ipitch, float* __restrict__ val_out, long vpitch,
@@ -633,8 +779,9 @@ extern "C" int64_t r4d_rad_dspark_walk_topk_scratch(const RadArgs* a) {
     const long long top_k = r4d_geti_or(a, "top_k", 0);
     const long long form = r4d_geti_or(a, "form", 0);
     if (M <= 0 || N <= 0 || top_k < 1 || top_k > kTopkMax) return 0;
-    const bool staged = (form == 1 && R > 0 && R <= kStageMaxRank);
-    const long long tile = staged ? 128LL : 256LL;
+    const bool sub8 = (form == 2 && R == 256);
+    const bool staged = (!sub8 && form == 1 && R > 0 && R <= kStageMaxRank);
+    const long long tile = sub8 ? (long long)kSub8Rows : (staged ? 128LL : 256LL);
     const long long n_blocks = (N + tile - 1) / tile;
     return ((int64_t)M * n_blocks * top_k * 12LL + 15LL) & ~15LL;
 }
@@ -668,7 +815,7 @@ extern "C" int r4d_rad_dspark_walk_topk(const RadArgs* a, RadStream stream) {
     const long long V = r4d_geti_or(a, "n_vocab", 0), N = r4d_geti_or(a, "N", 0);
     const long long voff = r4d_geti_or(a, "vocab_off", 0), astride = r4d_geti_or(a, "anchor_stride", 1);
     const long long form = r4d_geti_or(a, "form", 0), succ_sharded = r4d_geti_or(a, "succ_sharded", 0);
-    if (form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1) return R4D_NO(RAD_E_INVAL);
+    if (form < 0 || form > 2 || succ_sharded < 0 || succ_sharded > 1) return R4D_NO(RAD_E_INVAL);
     if (steps < 1 || steps > INT_MAX || step < 0 || step >= steps ||
         top_k < 1 || top_k > kTopkMax || R < 32 || R > kWalkMaxRank || (R % 32) ||
         V < 1 || V > INT_MAX - 1 || N < 0 || voff < 0 || voff + N > V || astride < 1)
@@ -722,8 +869,9 @@ extern "C" int r4d_rad_dspark_walk_topk(const RadArgs* a, RadStream stream) {
     }
 
     const int succ_voff = succ_sharded ? 0 : (int)voff;
-    const bool staged = (form == 1 && R <= kStageMaxRank);
-    const long long tile = staged ? 128LL : 256LL;
+    const bool sub8 = (form == 2 && R == 256);
+    const bool staged = (!sub8 && form == 1 && R <= kStageMaxRank);
+    const long long tile = sub8 ? (long long)kSub8Rows : (staged ? 128LL : 256LL);
     const long long n_blocks = N > 0 ? (N + tile - 1) / tile : 0LL;
     const int64_t need = ((int64_t)S * n_blocks * top_k * 12LL + 15LL) & ~15LL;
     if (need > 0 && (!a->scratch || a->scratch_bytes < need)) return R4D_NO(RAD_E_SCRATCH);
@@ -738,35 +886,68 @@ extern "C" int r4d_rad_dspark_walk_topk(const RadArgs* a, RadStream stream) {
         const unsigned wpw = staged ? 4u : 8u;
         const unsigned blocks = r4d_cliff_rows((unsigned)n_blocks, 1u, wpw);
         const unsigned tpb = staged ? 128u : 256u;
-        auto launch1 = [&](auto st_tag, auto mm_tag) -> int {
-            constexpr bool ST = decltype(st_tag)::value;
-            constexpr bool MM = decltype(mm_tag)::value;
-            return chain
-                ? R4D_EMIT(stream, (dspark_walk_topk_stage1_kernel<ST, MM, r4dchain>), dim3(blocks),
-                           dim3(tpb), 0, (const float*)logits->data, (long)lpitch,
-                           (const int*)anchor->data, (long)astride,
-                           step > 0 ? (const int*)prev->data : (const int*)nullptr, (long)ppitch,
-                           (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, sk, sv,
-                           (int)S, (int)step, (int)steps, (int)top_k, (int)R, (int)V, (int)N,
-                           (int)voff, succ_voff, (int)n_blocks, mm_r ? mm_r->data : nullptr,
-                           mm_r ? mm_r->dtype : 0u, mm_t ? mm_t->data : nullptr,
-                           mm_t ? mm_t->dtype : 0u)
-                : R4D_EMIT(stream, (dspark_walk_topk_stage1_kernel<ST, MM, R4dUnchained>),
-                           dim3(blocks), dim3(tpb), 0, (const float*)logits->data, (long)lpitch,
-                           (const int*)anchor->data, (long)astride,
-                           step > 0 ? (const int*)prev->data : (const int*)nullptr, (long)ppitch,
-                           (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, sk, sv,
-                           (int)S, (int)step, (int)steps, (int)top_k, (int)R, (int)V, (int)N,
-                           (int)voff, succ_voff, (int)n_blocks, mm_r ? mm_r->data : nullptr,
-                           mm_r ? mm_r->dtype : 0u, mm_t ? mm_t->data : nullptr,
-                           mm_t ? mm_t->dtype : 0u);
-        };
-        if (staged)
-            rc = has_mm ? launch1(std::true_type{}, std::true_type{})
-                        : launch1(std::true_type{}, std::false_type{});
-        else
-            rc = has_mm ? launch1(std::false_type{}, std::true_type{})
-                        : launch1(std::false_type{}, std::false_type{});
+        if (sub8) {
+            auto launch_sub8 = [&](auto s1_tag, auto mm_tag) -> int {
+                constexpr bool S1 = decltype(s1_tag)::value;
+                constexpr bool MM = decltype(mm_tag)::value;
+                return chain
+                    ? R4D_EMIT(stream, (dspark_walk_topk_sub8_stage1_kernel<S1, MM, r4dchain>),
+                               dim3(blocks), dim3(kSub8Threads), 0, (const float*)logits->data,
+                               (long)lpitch, (const int*)anchor->data, (long)astride,
+                               step > 0 ? (const int*)prev->data : (const int*)nullptr,
+                               (long)ppitch, (const r4d_u16*)pred->data,
+                               (const r4d_u16*)succ->data, sk, sv, (int)S, (int)step, (int)steps,
+                               (int)top_k, (int)V, (int)N, (int)voff, succ_voff, (int)n_blocks,
+                               mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                               mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u)
+                    : R4D_EMIT(stream,
+                               (dspark_walk_topk_sub8_stage1_kernel<S1, MM, R4dUnchained>),
+                               dim3(blocks), dim3(kSub8Threads), 0, (const float*)logits->data,
+                               (long)lpitch, (const int*)anchor->data, (long)astride,
+                               step > 0 ? (const int*)prev->data : (const int*)nullptr,
+                               (long)ppitch, (const r4d_u16*)pred->data,
+                               (const r4d_u16*)succ->data, sk, sv, (int)S, (int)step, (int)steps,
+                               (int)top_k, (int)V, (int)N, (int)voff, succ_voff, (int)n_blocks,
+                               mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                               mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+            };
+            if (S == 1)
+                rc = has_mm ? launch_sub8(std::true_type{}, std::true_type{})
+                            : launch_sub8(std::true_type{}, std::false_type{});
+            else
+                rc = has_mm ? launch_sub8(std::false_type{}, std::true_type{})
+                            : launch_sub8(std::false_type{}, std::false_type{});
+        } else {
+            auto launch1 = [&](auto st_tag, auto mm_tag) -> int {
+                constexpr bool ST = decltype(st_tag)::value;
+                constexpr bool MM = decltype(mm_tag)::value;
+                return chain
+                    ? R4D_EMIT(stream, (dspark_walk_topk_stage1_kernel<ST, MM, r4dchain>), dim3(blocks),
+                               dim3(tpb), 0, (const float*)logits->data, (long)lpitch,
+                               (const int*)anchor->data, (long)astride,
+                               step > 0 ? (const int*)prev->data : (const int*)nullptr, (long)ppitch,
+                               (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, sk, sv,
+                               (int)S, (int)step, (int)steps, (int)top_k, (int)R, (int)V, (int)N,
+                               (int)voff, succ_voff, (int)n_blocks, mm_r ? mm_r->data : nullptr,
+                               mm_r ? mm_r->dtype : 0u, mm_t ? mm_t->data : nullptr,
+                               mm_t ? mm_t->dtype : 0u)
+                    : R4D_EMIT(stream, (dspark_walk_topk_stage1_kernel<ST, MM, R4dUnchained>),
+                               dim3(blocks), dim3(tpb), 0, (const float*)logits->data, (long)lpitch,
+                               (const int*)anchor->data, (long)astride,
+                               step > 0 ? (const int*)prev->data : (const int*)nullptr, (long)ppitch,
+                               (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, sk, sv,
+                               (int)S, (int)step, (int)steps, (int)top_k, (int)R, (int)V, (int)N,
+                               (int)voff, succ_voff, (int)n_blocks, mm_r ? mm_r->data : nullptr,
+                               mm_r ? mm_r->dtype : 0u, mm_t ? mm_t->data : nullptr,
+                               mm_t ? mm_t->dtype : 0u);
+            };
+            if (staged)
+                rc = has_mm ? launch1(std::true_type{}, std::true_type{})
+                            : launch1(std::true_type{}, std::false_type{});
+            else
+                rc = has_mm ? launch1(std::false_type{}, std::true_type{})
+                            : launch1(std::false_type{}, std::false_type{});
+        }
         if (rc != RAD_OK) return rc;
     }
 

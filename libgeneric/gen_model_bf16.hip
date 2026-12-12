@@ -305,6 +305,41 @@ __global__ __launch_bounds__(kThreads) void binary_kernel(
     if constexpr (CH::on) gen_chain_done();
 }
 
+/* Vectorized 128-bit (8 x bf16) binary add/mul with grid.y column parallelism for decode & prefill.
+ * Bit-identical to binary_kernel at div == 1.0f, b_step == 1. */
+constexpr uint32_t kBinVecThreads = 128;
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(kBinVecThreads) void binary_bf16_vec8_kernel(
+    const uint16_t* a, const uint16_t* b, uint16_t* y,
+    uint32_t M, uint32_t ng8, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    for (uint32_t m = blockIdx.x; m < M; m += gridDim.x) {
+        const uint4* ar = (const uint4*)(a + (size_t)m * a_ld);
+        const uint4* br = (const uint4*)(b + (size_t)m * b_ld);
+        uint4* yr = (uint4*)(y + (size_t)m * y_ld);
+        for (uint32_t g = blockIdx.y * kBinVecThreads + threadIdx.x; g < ng8;
+             g += gridDim.y * kBinVecThreads) {
+            const uint4 va = ar[g];
+            const uint4 vb = br[g];
+            const uint32_t da[4] = { va.x, va.y, va.z, va.w };
+            const uint32_t db[4] = { vb.x, vb.y, vb.z, vb.w };
+            uint32_t dy[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float u0 = bf16_to_f32((uint16_t)(da[q] & 0xFFFFu));
+                const float u1 = bf16_to_f32((uint16_t)(da[q] >> 16));
+                const float v0 = bf16_to_f32((uint16_t)(db[q] & 0xFFFFu));
+                const float v1 = bf16_to_f32((uint16_t)(db[q] >> 16));
+                const uint16_t r0 = f32_to_bf16(mul ? u0 * v0 : u0 + v0);
+                const uint16_t r1 = f32_to_bf16(mul ? u1 * v1 : u1 + v1);
+                dy[q] = (uint32_t)r0 | ((uint32_t)r1 << 16);
+            }
+            yr[g] = make_uint4(dy[0], dy[1], dy[2], dy[3]);
+        }
+    }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // The f32 form (a video decoder's residual stream, a vocoder's branch mean), with the same
 // broadcast rule and `div`. Flat over the M x n extent: a vocoder's last stages are a few channels
 // over a million rows, which a workgroup a row would leave mostly idle. `y` may be `a` (an
@@ -776,6 +811,21 @@ static int binary_bf16_emit(long a, long b, long y, int M, int n, int op, int a_
     if (!y_ld) y_ld = n;
     const uint32_t b_step = b_ld < 0 ? 0u : 1u;
     if (b_ld < 0) b_ld = 0;
+    if constexpr (std::is_same_v<TB, uint16_t>) {
+        if (b_step == 1u && (n % 8) == 0 && (a_ld % 8) == 0 && (b_ld == 0 || (b_ld % 8) == 0) &&
+            (y_ld % 8) == 0 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)y) & 15u) == 0u) {
+            const uint32_t ng8 = (uint32_t)(n / 8);
+            const uint32_t gy_raw = (ng8 + kBinVecThreads - 1u) / kBinVecThreads;
+            const uint32_t gy = gy_raw < 1u ? 1u : (gy_raw > 64u ? 64u : gy_raw);
+            const uint32_t gx = (uint32_t)M > 65535u ? 65535u : (uint32_t)M;
+            return emit_rc(gen_emit((RadStream)(uintptr_t)stream,
+                                    chain ? binary_bf16_vec8_kernel<r4dchain>
+                                          : binary_bf16_vec8_kernel<GenUnchained>,
+                                    dim3(gx, gy), dim3(kBinVecThreads), 0, (const uint16_t*)a,
+                                    (const uint16_t*)b, (uint16_t*)y, (uint32_t)M, ng8,
+                                    (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, op));
+        }
+    }
     return emit_rc(gen_emit((RadStream)(uintptr_t)stream,
                             chain ? binary_kernel<r4dchain, TB> : binary_kernel<GenUnchained, TB>,
                             dim3((uint32_t)M), dim3(kThreads), 0, (const uint16_t*)a,

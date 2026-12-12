@@ -221,6 +221,12 @@ __global__ __launch_bounds__(NTHR) void gather_kernel(R4D_MG_PARAMS) {
     __shared__ float   s_w[kGatherSlots];
     gather_body<NTHR, F32>(R4D_MG_ARGS, s_i, s_w);
 }
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void gather_kernel10(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    gather_body<NTHR, F32, 10, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
+}
 /* Sixteen slots and eight columns a lane: the decode form where the launcher's shape check allows
  * it, and the same sums as `gather_kernel` (r4d_selftest's byte compare, tests/r4d_emu). */
 template <uint32_t NTHR, bool F32 = false>
@@ -250,6 +256,14 @@ __global__ __launch_bounds__(NTHR) void r4dchain_moe_gather(R4D_MG_PARAMS) {
     __shared__ float   s_w[kGatherSlots];
     r4d_chain_wait();
     gather_body<NTHR, F32>(R4D_MG_ARGS, s_i, s_w);
+    r4d_chain_done();
+}
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void r4dchain_moe_gather10(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    r4d_chain_wait();
+    gather_body<NTHR, F32, 10, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
     r4d_chain_done();
 }
 template <uint32_t NTHR, bool F32 = false>
