@@ -208,6 +208,15 @@ struct ErnieHca {
         return rad_decl_op(b, "rope", ps.data(), (int)ps.size(), RAD_NOWEIGHTS);
     }
 
+    static bool part_is_bf16(const Geom& g) {
+        if (!g.wire_exact) return true;
+        static const bool env_bf16 = []() {
+            const char* e = std::getenv("RADIANCE_ERNIE_PART_BF16");
+            return e && std::atoi(e) != 0;
+        }();
+        return env_bf16;
+    }
+
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const Config& cfg, Wire* w,
                             const char* pfx = "hca", bool skip_dead_x = false) {
         if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_seqs < 1 ||
@@ -216,7 +225,7 @@ struct ErnieHca {
         const int64_t T = g.max_tok;
         const Split sp = split_of(g);
         const bool alias_w = head_alias_ok(g);
-        const uint32_t part_dt = g.wire_exact ? RAD_F32 : RAD_BF16;
+        const uint32_t part_dt = part_is_bf16(g) ? RAD_BF16 : RAD_F32;
         if (g.attn_zero) {
             if (!w->part)
                 w->part = sp.heads ? decl_b(b, nm.f("%s.part", pfx), part_dt, { T, kVhaRank * kHeadDim })
@@ -234,7 +243,7 @@ struct ErnieHca {
         std::snprintf(stem, sizeof stem, "%s.c_q", pfx);
         RAD_ARCH_TRY(w->c_q.declare_trunk(b, nm, g, stem, kQLora, T_cq));
         const int64_t qdim = sp.heads ? kQDim / sp.aw : kQDim;
-        const bool inplace_q = !sp_proj && skip_dead_x &&
+        const bool inplace_q = skip_dead_x &&
                                rad_op_declared(b, "hca_q_norm_rope") != 0 && [] {
             const char* s = std::getenv("RADIANCE_ERNIE_INPLACE_Q");
             return !s || s[0] != '0';
@@ -384,7 +393,7 @@ struct ErnieHca {
             if (head_sharded || head_alias) {
                 if (!w.part) return RAD_E_INVAL;
                 const int64_t pt = head_sharded ? T : 1;
-                const char* pdt = g.wire_exact ? "f32" : "bf16";
+                const char* pdt = part_is_bf16(g) ? "bf16" : "f32";
                 rad_op& rf = head_sharded ? op_fill : op_fill_1;
                 rad_op& ra = head_sharded ? op_part_ar : op_part_ar_1;
                 rf = rw(b, RAD_OP(b, "fill",
@@ -842,7 +851,7 @@ struct ErnieHca {
         }
         op_o_rope = rw(b, decl_hca_rope(b, c, T, local_heads, 1, lo_w), { w.attn_out }, { w.attn_out });
         if (head_sharded) {
-            const char* pdt = g.wire_exact ? "f32" : "bf16";
+            const char* pdt = part_is_bf16(g) ? "bf16" : "f32";
             op_vha_partial = rw(b,
                                 RAD_OP(b, "vha_postmix_partial",
                                        RAD_PARAMS(RAD_RANGE("M", 1, T),
@@ -915,7 +924,7 @@ struct ErnieHca {
             op_attn_1 = decl_hca_attn_op(1, 1, local_heads_1, w_sink_1, w.q_1, w.attn_out_1);
             op_o_rope_1 = rw(b, decl_hca_rope(b, c, 1, local_heads_1, 1),
                              { w.attn_out_1 }, { w.attn_out_1 });
-            const char* pdt1 = g.wire_exact ? "f32" : "bf16";
+            const char* pdt1 = part_is_bf16(g) ? "bf16" : "f32";
             op_vha_partial_1 = rw(b,
                                   RAD_OP(b, "vha_postmix_partial",
                                          RAD_PARAMS(RAD_RANGE("M", 1, 1),
@@ -1229,7 +1238,7 @@ struct ErnieHca {
          * unordered AQL dispatches before op_attn drains everything; or use row-split
          * collectives across TP ranks on long prompts (split_proj). */
         const bool do_split = split_proj && T >= kSplitProjMin && !use_alias &&
-                              !c.calib_skip_kv_store;
+                              !c.calib_skip_kv_store && batch->ckpt_cut <= 0;
         if (do_split) {
             const int64_t rp = split_part_rows(T, g.world);
             const int64_t r_lo = (int64_t)g.rank * rp;

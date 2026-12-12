@@ -1012,6 +1012,7 @@ struct ErnieMoe {
         if (shared_side_ok || ar_overlap > 0) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
         if (ar_overlap > 0) {
             if (w.moe.edn) RAD_ARCH_TRY(rad_buf_concurrent(b, w.moe.edn));
+            if (w.lat.x)   RAD_ARCH_TRY(rad_buf_concurrent(b, w.lat.x));
             if (split_proj) {
                 for (rad_buf v : { w.ids_part, w.ew_part, w.lat_q_part, w.lat_s_part,
                                    w.moe.ids, w.moe.ew, w.lat.cq(), w.lat.cs(), w.lat.x })

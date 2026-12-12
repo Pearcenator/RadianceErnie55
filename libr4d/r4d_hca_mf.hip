@@ -791,7 +791,7 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
         if constexpr (PartBF16) {
             /* Stage all 256 columns of bf16 `part` once per row (2 x uint2 -> 256*24*2 = 12 KiB
              * LDS, <32 KiB total for both TP4 and TP2), dropping 9 __syncthreads() to 2 lds_barrier(). */
-            if (m > m0) lds_barrier();
+            lds_barrier(); /* protect vf[] loads from s_pt[0] on m == m0 and s_out reads on m > m0 */
             for (int c64 = 0; c64 < 256; c64 += 64) {
                 const uint16_t* pa_ptr =
                     (const uint16_t*)part + (long)m * p_rs + (long)(2 * kp) * p_hs + c256 + c64 + 4 * q4;

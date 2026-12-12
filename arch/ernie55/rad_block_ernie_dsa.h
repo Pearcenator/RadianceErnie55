@@ -171,6 +171,15 @@ struct ErnieDsa {
         return rad_decl_op(b, "rope", ps, rotary_offset ? 9 : 8, RAD_NOWEIGHTS);
     }
 
+    static bool part_is_bf16(const Geom& g) {
+        if (!g.wire_exact) return true;
+        static const bool env_bf16 = []() {
+            const char* e = std::getenv("RADIANCE_ERNIE_PART_BF16");
+            return e && std::atoi(e) != 0;
+        }();
+        return env_bf16;
+    }
+
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w, int64_t real_tok = 0,
                             const char* pfx = "dsa", bool skip_dead_x = false) {
         if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
@@ -178,7 +187,7 @@ struct ErnieDsa {
         const int64_t T = g.max_tok;
         const Split sp = split_of(g);
         const bool alias_w = head_alias_ok(g);
-        const uint32_t part_dt = g.wire_exact ? RAD_F32 : RAD_BF16;
+        const uint32_t part_dt = part_is_bf16(g) ? RAD_BF16 : RAD_F32;
         if (g.attn_zero) {
             if (!w->part)
                 w->part = sp.heads ? decl_b(b, nm.f("%s.part", pfx), part_dt, { T, kVhaRank * kVHead })
@@ -333,7 +342,7 @@ struct ErnieDsa {
             if (head_sharded || head_alias) {
                 if (!w.part) return RAD_E_INVAL;
                 const int64_t pt = head_sharded ? T : 1;
-                const char* pdt = g.wire_exact ? "f32" : "bf16";
+                const char* pdt = part_is_bf16(g) ? "bf16" : "f32";
                 rad_op& rf = head_sharded ? op_fill : op_fill_1;
                 rad_op& ra = head_sharded ? op_part_ar : op_part_ar_1;
                 rf = rw(b, RAD_OP(b, "fill",
@@ -702,7 +711,7 @@ struct ErnieDsa {
                               RAD_WEIGHTS(w_kv_b)),
                        { w.lat_out }, { w.v_out });
         if (head_sharded) {
-            const char* pdt = g.wire_exact ? "f32" : "bf16";
+            const char* pdt = part_is_bf16(g) ? "bf16" : "f32";
             op_vha_partial = rw(b,
                                 RAD_OP(b, "vha_postmix_partial",
                                        RAD_PARAMS(RAD_RANGE("M", 1, T),
@@ -801,7 +810,7 @@ struct ErnieDsa {
                                                RAD_INT("w_offset", kNope)),
                                     RAD_WEIGHTS(w_kv_b_1)),
                              { w.lat_out_1 }, { w.v_out_1 });
-            const char* pdt1 = g.wire_exact ? "f32" : "bf16";
+            const char* pdt1 = part_is_bf16(g) ? "bf16" : "f32";
             op_vha_partial_1 = rw(b,
                                   RAD_OP(b, "vha_postmix_partial",
                                          RAD_PARAMS(RAD_RANGE("M", 1, 1),

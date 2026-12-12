@@ -298,7 +298,7 @@ static int block_wires(RadBuilder* b, Model& m) {
          * so rad_buf_concurrent keeps only what is touched across the lane-1 window while every
          * lane-0 per-layer transient (HCA/DSA/MoE/Dense/DSpark) packs into one peak layer. */
         const int64_t T = g.max_tok;
-        const uint32_t part_dt = g.wire_exact ? RAD_F32 : RAD_BF16;
+        const uint32_t part_dt = ErnieHca::part_is_bf16(g) ? RAD_BF16 : RAD_F32;
         const auto hsp = ErnieHca::split_of(g);
         const bool halias = ErnieHca::head_alias_ok(g);
         m.hw.part = hsp.heads ? decl_b(b, nm.f("hca.part"), part_dt,
@@ -1338,6 +1338,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * - When attn_world < world, pipe_issue also runs mhc/ffn_tail on lane 1. */
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.y));
         if (m.mw.moe.edn) RAD_ARCH_TRY(rad_buf_concurrent(b, m.mw.moe.edn));
+        /* moe.issue_ar reduces w.lat.x on lane 1 while lane 0 runs shared.step / step_finish. */
+        if (m.mw.lat.x) RAD_ARCH_TRY(rad_buf_concurrent(b, m.mw.lat.x));
         if (m.act.x)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.x));
         if (m.act.cq()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.cq()));
         if (m.act.cs()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.cs()));
@@ -1418,8 +1420,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 /* ------------------------------------------------------------------ step */
+static int64_t pipe_min_tok() {
+    static const int64_t v = []() -> int64_t {
+        const char* s = std::getenv("RADIANCE_ERNIE_PIPE_MIN_TOK");
+        if (!s || !*s) return 128;
+        const long long n = std::strtoll(s, nullptr, 10);
+        return n < 128 ? 128 : (n > 65536 ? 65536 : (int64_t)n);
+    }();
+    return v;
+}
+
 static bool pipelined(const Model& m, const RadBatch* batch) {
-    if (!m.pipe_on || m.g.attn_world != m.g.world || !batch || batch->n_tok < 128 ||
+    if (!m.pipe_on || m.g.attn_world != m.g.world || !batch || batch->n_tok < pipe_min_tok() ||
         batch->ckpt_cut > 0)
         return false;
     if (m.calib.on || m.exp_calib.on) return false;
