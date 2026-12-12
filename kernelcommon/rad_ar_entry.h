@@ -2783,6 +2783,93 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g)(const RadArgs* a, RadStre
 #if RAD_AR_EXTENDED
 }
 
+/* Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
+ * quantisation on the wide transport (r4d_fused_quant.hip's ar_rmsnorm_had_quant_i8g_wide_kernel). */
+extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, RadStream s) {
+    traffic_uncounted_rank();
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x  = RAD_AR_FN(opt)(a, AL_X);
+    const RadTensor* rs = RAD_AR_FN(opt)(a, AL_RESID);
+    const RadTensor* w  = RAD_AR_FN(opt)(a, AL_W);
+    const RadTensor* q  = RAD_AR_FN(opt)(a, AL_Q);
+    const RadTensor* sc = RAD_AR_FN(opt)(a, AL_SCALE);
+    const RadTensor* ob = RAD_AR_FN(opt)(a, AL_OUTBF16);
+    const RadTensor* wpo = RAD_AR_FN(opt)(a, AL_WPOST);
+    if (!x || !w || !q || !sc) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (wpo) return RAD_E_UNSUPPORTED;
+    if (!RAD_AR_FN(contig)(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || q->rank != 2 || sc->rank != 2) return RAD_E_SHAPE;
+    if (ob && ob->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
+    const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
+    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp) return RAD_E_SHAPE;
+    const long long nkb = K / grp;
+    if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (q->shape[0] != M || q->shape[1] != K) return RAD_E_SHAPE;
+    if (sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    if (ob && (ob->shape[0] != M || ob->shape[1] != K)) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+    const long long xp = RAD_AR_FN(row_pitch)(x), qp = RAD_AR_FN(row_pitch)(q),
+                    sp = RAD_AR_FN(row_pitch)(sc);
+    const long long yp = ob ? RAD_AR_FN(row_pitch)(ob) : 0, rp = rs ? RAD_AR_FN(row_pitch)(rs) : 0;
+    if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+
+    if ((int)RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_INVAL;
+    const float eps  = (float)RAD_AR_FN(getf)(a, "eps", 1e-6);
+    const float wadd = (float)RAD_AR_FN(getf)(a, "wadd", 0.0);
+    const int w_f32  = w->dtype == RAD_F32;
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    static const int nb_cap_env = [] {
+        const char* e = std::getenv("RADIANCE_AR4_LN_NBLOCKS");
+        if (!e || !*e) return 8;
+        int v = std::atoi(e);
+        return v < 1 ? 8 : (v > 64 ? 64 : v);
+    }();
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (cfgv.nblocks <= 0 && nblocks > nb_cap_env) nblocks = nb_cap_env;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = M;
+    if (M * K > wcap) { rows_w = wcap / K; if (rows_w < 1) return RAD_E_SHAPE; }
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
+        int nbw = nblocks;
+        if (nbw > (int)mm) nbw = (int)mm;
+        if (nbw < 1) nbw = 1;
+        const long ew = (r0 + mm < M) ? 0L : early;
+        const int e = RAD_AR_FN(ar_rmsnorm_had_quant_i8g_4rank)(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+            RAD_AR_FN(addr)(x) + r0 * K * 2,
+            rs ? RAD_AR_FN(addr)(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
+            RAD_AR_FN(addr)(w),
+            ob ? RAD_AR_FN(addr)(ob) + r0 * yp * rad_dtype_bytes(ob->dtype, 1) : 0L,
+            RAD_AR_FN(addr)(q) + r0 * qp, RAD_AR_FN(addr)(sc) + r0 * sp * 4,
+            (int)mm, (int)K, eps, wadd, w_f32, (int)rp, (int)yp, (int)qp, (int)sp,
+            (int)in->rank, (long)(uintptr_t)s, nbw, cfgv.drain, cfgv.acq, cfgv.pub, ew,
+            ew ? in->gate_ctr : 0L, (int)grp,
+            RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0);
+        if (e != 0) return RAD_E_SHAPE;
+        if (ew) return RAD_LINK_ENDED;
+    }
+    return RAD_OK;
+}
+
 /* ar_rmsnorm: ar_rmsnorm_quant_fp8 without the quantiser, for a block whose linears read the bf16
  * norm output (arch/common's bf16 blocks). Its operands are that op's minus `q` and `scale`, with
  * `y` required; the exact wire only. The checks, the block count and the norm's width are
@@ -3696,6 +3783,7 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_gather_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||
+           launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank);

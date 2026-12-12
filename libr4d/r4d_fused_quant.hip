@@ -34,6 +34,7 @@
 
 #include "r4d.h"
 #include "r4d_ar_seq.h"   // the all-reduce sequence step the fused all-reduce + norm takes
+#include "r4d_ar_wide.h"  // the four-rank wide all-reduce transport (ar_rmsnorm_had_quant_iq8r_4rank)
 #include "r4d_quant_args.h"
 #include "r4d_emit.h"
 #include "r4d_chain.h"    // the chained forms of the rotated int8 producers
@@ -887,6 +888,106 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Four-rank exact one-shot all-reduce + optional residual add + RMS norm + 128-wide Hadamard +
+// IQ8R (256-group) / 128-group int8 quantisation in one launch (ar_rmsnorm_had_quant_iq8r_4rank).
+// Transport matches r4d_ar_oneshot_4rank_exact and ar_rmsnorm_quant_i8_wide_kernel (wide seq,
+// 2*s handshake, (parity, source) slots, r4d_ar_link_landed), so it safely shares an ArInst on
+// one stream. Each row's folded bf16 sum is written both to `x` (preserving the standalone AR
+// contract) and to dynamic LDS `rowbuf[n]`, so lanes_sumsq and norm_quant_row read from LDS with
+// zero VRAM re-reads and bit-identical arithmetic to all_reduce + rmsnorm_had_quant_iq8r.
+template <int WS>
+__device__ __forceinline__ int4 fq_fold_word8(const int4* const* src4, size_t k) {
+    int4 v[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r) v[r] = src4[r][k];
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += bf2f(pv[j]);
+    }
+    int4 a;
+    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
+    return a;
+}
+
+template <bool WF32, bool RES, uint32_t THR, uint32_t SUB, int WS, class CH = R4dUnchained>
+__global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
+    uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
+    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int M, uint32_t n,
+    uint32_t nkb, float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld,
+    uint32_t s_ld, int slot_stride16, int rank, int drain, int acq, int pub, long long* gate,
+    unsigned int* gate_ctr) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int NPEERS = WS - 1;
+    extern __shared__ uint16_t rowbuf[];
+    __shared__ float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
+    const long long gate_word = r4d_ar_link_word(gate, tid);
+
+    r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    const int parity = (int)s_slot;
+
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p)
+        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    const int wpr = (int)(n >> 3);
+    const int4* const in4 = (const int4*)x;
+    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+        const int4 v = in4[k];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+    }
+
+    r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
+
+    const int4* src4[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r)
+        src4[r] = r == rank ? (const int4*)x
+                            : my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16;
+
+    for (int row = r0; row < r1; ++row) {
+        uint16_t* __restrict__ xr = x + (size_t)row * n;
+        uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
+        for (int k = (int)tid; k < wpr; k += (int)THR) {
+            const int4 folded = fq_fold_word8<WS>(src4, (size_t)row * wpr + k);
+            ((int4*)xr)[k] = folded;
+            ((int4*)rowbuf)[k] = folded;
+        }
+        __syncthreads();
+        if constexpr (RES) {
+            for (uint32_t i = tid; i < n; i += THR) {
+                const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(rowbuf[i]));
+                rr[i] = h;
+                rowbuf[i] = h;
+            }
+            __syncthreads();
+        }
+        const float ss = lanes_sumsq(rowbuf, n);
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, SUB, true>(
+            rowbuf, w, y ? y + (size_t)row * y_ld : nullptr, q + (size_t)row * q_ld, s,
+            (size_t)row * s_ld, n, nkb, rs, wadd);
+        if (row + 1 < r1) __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 }  // namespace
 
 // `w` is the norm gain, f32 when `w_f32` and bf16 otherwise (see r4d_model_bf16's rmsnorm). `y`
@@ -1207,6 +1308,86 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, 
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
                                    wire, loc_pack, loc_scale_off, 0, true, stage,
                                    group == 2 * (int)kGroup, chain != 0);
+}
+
+// Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
+// quantisation on the wide transport.
+extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y, long q, long s,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int group, int chain) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    if (!x || !w || !q || !s) return -1;
+    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || n <= 0) return -2;
+    if (group != 2 * (int)kGroup) return -12;
+    if (n % group) return -3;
+    if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!r_ld) r_ld = n;
+    if (!y_ld) y_ld = n;
+    if (!q_ld) q_ld = n;
+    const int nkb = n / group;
+    if (!s_ld) s_ld = nkb;
+
+    R4DArWidePeers<int4, NPEERS> peers{};
+    for (int i = 0; i < NPEERS; ++i) {
+        if (!ps[i] || !pf[i]) return -1;
+        peers.scratch[i] = (int4*)ps[i];
+        peers.flags[i] = (unsigned int*)pf[i];
+        peers.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_scratch");
+        r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_flags");
+        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_had_quant_i8g_4rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer scratch");
+            r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer flags");
+        }
+    } catch (...) {
+        return -8;
+    }
+
+    const int thr = (n == 2048) ? 256 : r4d_act_threads(M, n);
+    const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
+#define R4D_ARH4_LAUNCH(WF, RS, T, CH)                                                             \
+    hipLaunchKernelGGL((ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, 2u, WS, CH>),              \
+                       dim3((uint32_t)nb), dim3(T), lds_bytes, (hipStream_t)stream,                \
+                       (uint16_t*)x, (uint16_t*)res, (const void*)w, (uint16_t*)y, (uint8_t*)q,    \
+                       (float*)s, peers, (const int4*)my_scratch, (unsigned int*)my_flags,         \
+                       (unsigned int*)seq_ctrs, M, (uint32_t)n, (uint32_t)nkb, eps, wadd,          \
+                       (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld, (uint32_t)s_ld,             \
+                       (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,                \
+                       (unsigned int*)gate_ctr)
+#define R4D_ARH4_C(WF, RS, T)                                                                      \
+    do { if (chain) R4D_ARH4_LAUNCH(WF, RS, T, r4dchain);                                          \
+         else       R4D_ARH4_LAUNCH(WF, RS, T, R4dUnchained); } while (0)
+#define R4D_ARH4_T(WF, RS)                                                                         \
+    do { if (thr == 256)      R4D_ARH4_C(WF, RS, 256);                                             \
+         else if (thr == 512) R4D_ARH4_C(WF, RS, 512);                                             \
+         else                 R4D_ARH4_C(WF, RS, 1024); } while (0)
+    if (w_f32) { if (res) R4D_ARH4_T(true, true);  else R4D_ARH4_T(true, false); }
+    else       { if (res) R4D_ARH4_T(false, true); else R4D_ARH4_T(false, false); }
+#undef R4D_ARH4_T
+#undef R4D_ARH4_C
+#undef R4D_ARH4_LAUNCH
+    return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
 // The same all-reduce, residual add and norm with no quantiser (ar_rmsnorm), for a block whose

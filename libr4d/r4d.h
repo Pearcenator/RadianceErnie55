@@ -795,6 +795,15 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
                                   int group = 128, int chain = 0);
+int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_stride16, long x, long res, long w, long y,
+                                        long q, long s, int M, int n, float eps, float wadd,
+                                        int w_f32, int r_ld, int y_ld, int q_ld, int s_ld,
+                                        int rank, long stream, int nblocks, int drain, int acq,
+                                        int pub, long gate, long gate_ctr, int group = 256,
+                                        int chain = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
 // width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.

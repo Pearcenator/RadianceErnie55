@@ -590,11 +590,16 @@ TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
                     auto v = run_passes(b, moe_step, { k.get() }, rank, world);
                     CHECK_PASSES(b, v);
                     const std::vector<std::string> got = issued_ops(b, *v[0]);
-                    CHECK_EQ(count_issued(got, "all_reduce"), reduce);
+                    const bool fused = reduce && world == 4 && k->b.n_tok <= 64;
+                    CHECK_EQ(count_issued(got, "all_reduce"), fused ? 0 : reduce);
+                    CHECK_EQ(count_issued(got, "ar_rmsnorm_had_quant_i8g"), fused ? 1 : 0);
                     if (reduce) {
-                        const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
+                        const char* rop = fused ? "ar_rmsnorm_had_quant_i8g" : "all_reduce";
+                        const auto at = std::find(got.begin(), got.end(), rop) - got.begin();
+                        REQUIRE(at > 0 && (size_t)at + 1 < got.size());
                         CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
-                        CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm_had_quant_i8g"));
+                        CHECK_EQ(got[(size_t)at + 1],
+                                 std::string(fused ? "gemm_nt_q" : "rmsnorm_had_quant_i8g"));
                     }
                 }
             }

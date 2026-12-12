@@ -478,11 +478,13 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         CHECK_EQ(count_issued(v, "dspark_walk_step"), 8);
         CHECK_EQ(count_issued(v, "hc_enter"), 1);
         CHECK_EQ(count_issued(v, "mhc_pre_rmsnorm_had_quant_i8g"), 6);
-        CHECK_EQ(count_issued(v, "rmsnorm_had_quant_i8g"), 6);
+        CHECK_EQ(count_issued(v, "rmsnorm_had_quant_i8g"), world == 4 ? 3 : 6);
+        CHECK_EQ(count_issued(v, "ar_rmsnorm_had_quant_i8g"), world == 4 ? 3 : 0);
         CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
         CHECK_EQ(count_issued(v, "ar_mhc_post"), world == 3 ? 3 : 0);
-        /* At TP3 (T <= 32), the 3 stage attention all_reduces fuse into ar_mhc_post. */
-        CHECK_EQ(count_issued(v, "all_reduce"), world > 1 ? 4 : 0);
+        /* At TP3 (T <= 32), the 3 stage attention all_reduces fuse into ar_mhc_post;
+         * at TP4, the 3 stage MoE latent all_reduces fuse into ar_rmsnorm_had_quant_i8g. */
+        CHECK_EQ(count_issued(v, "all_reduce"), world == 4 ? 1 : (world > 1 ? 4 : 0));
 
         CHECK_PASSES(b, ctxs);
         check_schemas(b, ctxs);
